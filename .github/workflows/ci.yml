@@ -23,6 +23,16 @@ jobs:
           sudo ifconfig lo0 alias 127.0.0.3/32
       - run: go vet ./...
       - run: go test ./...
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '9.0.x'
+      - name: Build Windows desktop
+        if: runner.os == 'Windows'
+        run: dotnet build desktop/NetMerge.Desktop -c Release --nologo
+      - name: Check desktop contrast and control templates
+        if: runner.os == 'Windows'
+        run: dotnet run --project desktop/NetMerge.Desktop.Checks -c Release
       - name: Cross-build darwin/amd64
         if: runner.os == 'macOS'
         run: CGO_ENABLED=1 GOARCH=amd64 go build -o /dev/null ./cmd/net-merge

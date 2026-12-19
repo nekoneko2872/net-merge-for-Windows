@@ -20,27 +20,34 @@ const (
 )
 
 func probe(sl *Slot, f Family) bool {
+	up, _ := probeLatency(sl, f)
+	return up
+}
+
+func probeLatency(sl *Slot, f Family) (bool, float64) {
 	ip := sl.ip(f)
 	if ip == nil {
-		return false
+		return false, 0
 	}
 	network := "tcp4"
 	if f == Fam6 {
 		network = "tcp6"
 	}
 	for _, t := range probeTargets[f] {
+		start := time.Now()
 		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: ip}, Control: nics.ForceEgress(sl.Index, f == Fam6), Timeout: probeTimeout}
 		if c, err := d.Dial(network, t); err == nil {
 			c.Close()
-			return true
+			return true, float64(time.Since(start)) / float64(time.Millisecond)
 		}
 	}
-	return false
+	return false, 0
 }
 
 type probeJob struct {
-	sl *Slot
-	f  Family
+	sl   *Slot
+	f    Family
+	addr *slotAddr
 }
 
 // RunProbes checks every adapter's internet access per address family: new ones immediately,
@@ -59,7 +66,8 @@ func (s *Scheduler) RunProbes(stop <-chan struct{}) {
 		for _, j := range s.probeDue() {
 			go func() {
 				defer j.sl.probing[j.f].Store(false)
-				s.SetState(j.sl, j.f, probe(j.sl, j.f))
+				up, rtt := probeLatency(j.sl, j.f)
+				s.SetProbeResult(j.sl, j.f, j.addr, up, rtt)
 			}()
 		}
 	}
@@ -89,7 +97,7 @@ func (s *Scheduler) probeDue() []probeJob {
 			if now.Sub(sl.lastProbe[f]) >= every {
 				sl.lastProbe[f] = now
 				sl.probing[f].Store(true)
-				due = append(due, probeJob{sl, f})
+				due = append(due, probeJob{sl, f, sl.addr.Load()})
 			}
 		}
 	}

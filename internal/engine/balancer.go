@@ -21,6 +21,9 @@ type Balancer struct {
 	ConnectTimeout time.Duration
 	FailCooldown   time.Duration
 	v6mode         atomic.Int32
+	RouteFor       func(Flow) Route // immutable after startup
+	MaxUDPSessions int              // immutable after startup; zero disables the admission limit
+	udpSessions    atomic.Int64
 }
 
 // V6Mode decides what happens to IPv6 flows entering the TUN.
@@ -78,7 +81,7 @@ func (b *Balancer) V6State() string {
 }
 
 func NewBalancer(s *Scheduler) *Balancer {
-	return &Balancer{S: s, ConnectTimeout: 8 * time.Second, FailCooldown: 15 * time.Second}
+	return &Balancer{S: s, ConnectTimeout: 8 * time.Second, FailCooldown: 15 * time.Second, MaxUDPSessions: 1024}
 }
 
 // Windows socket error codes; the portable syscall.E* constants don't match them on Windows.
@@ -138,13 +141,15 @@ func (b *Balancer) DialTCP(ctx context.Context, host string, port int) (net.Conn
 		f, network = Fam6, "tcp6"
 	}
 	tried := map[string]struct{}{}
+	route := routeFrom(ctx)
+	route.workloadKey = workloadKey("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	rep := byte(repFailure)
 	var lastErr error = errors.New("no usable network adapter")
 	if f == Fam6 {
 		rep, lastErr = repNetUnreachable, errors.New("no usable IPv6 adapter")
 	}
 	for {
-		sl := b.S.AcquireFor(f, tried)
+		sl := b.S.AcquireRoute(f, tried, route)
 		if sl == nil {
 			return nil, nil, f, &dialError{rep: rep, err: lastErr}
 		}
@@ -155,7 +160,15 @@ func (b *Balancer) DialTCP(ctx context.Context, host string, port int) (net.Conn
 			Timeout:   b.ConnectTimeout,
 			KeepAlive: 30 * time.Second,
 		}
-		conn, err := d.DialContext(ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
+		// Reserve part of the outer deadline for another adapter if this one is unresponsive.
+		attempt := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok {
+			budget := min(b.ConnectTimeout, max(250*time.Millisecond, time.Until(deadline)/2))
+			attempt, cancel = context.WithTimeout(ctx, budget)
+		}
+		conn, err := d.DialContext(attempt, network, net.JoinHostPort(host, strconv.Itoa(port)))
+		cancel()
 		if err == nil {
 			return conn, sl, f, nil
 		}
@@ -185,24 +198,18 @@ var bufPool = sync.Pool{New: func() any { b := make([]byte, 128<<10); return &b 
 // closes both conns and releases the slot. Half-close is honoured so request/response
 // protocols that shut down their write side still receive the reply.
 func Relay(client, upstream net.Conn, sl *Slot, f Family, s *Scheduler) {
-	activity := s.track(sl, f)
+	activity := s.trackFlow(sl, f, workloadKey("tcp", upstream.RemoteAddr().String()))
 	var wg sync.WaitGroup
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			s.untrack(sl, f, activity)
-			s.ReleaseFor(sl, f)
-		})
-	} // at the first half-close, see slotConn
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		pump(upstream, client, &sl.bytesOut[f], sl, false, activity)
-		release()
 	}()
 	pump(client, upstream, &sl.bytesIn[f], sl, true, activity)
-	release()
 	wg.Wait()
+	s.untrack(sl, f, activity)
+	s.ReleaseFor(sl, f)
+	s.finishFlow(activity)
 	client.Close()
 	upstream.Close()
 }
@@ -214,7 +221,7 @@ func pump(dst, src net.Conn, counter *atomic.Int64, sl *Slot, down bool, activit
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			activity.bytes.Add(int64(n))
+			activity.record(down, n)
 			counter.Add(int64(n))
 			if _, werr := sl.writePaced(dst, buf[:n], down); werr != nil {
 				dst.Close()

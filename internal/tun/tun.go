@@ -122,6 +122,9 @@ var (
 type tunProxy struct{ b *engine.Balancer }
 
 func (p tunProxy) DialContext(ctx context.Context, m *M.Metadata) (net.Conn, error) {
+	if p.b.RouteFor != nil {
+		ctx = engine.WithRoute(ctx, p.b.RouteFor(engine.Flow{Protocol: "tcp", Source: netip.AddrPortFrom(m.SrcIP.Unmap(), m.SrcPort), Destination: netip.AddrPortFrom(m.DstIP.Unmap(), m.DstPort)}))
+	}
 	return p.b.DialPinned(ctx, m.DstIP.Unmap().String(), int(m.DstPort))
 }
 
@@ -130,7 +133,33 @@ func (p tunProxy) DialUDP(m *M.Metadata) (net.PacketConn, error) {
 	if d := m.DstIP.Unmap(); d.Is6() {
 		f = engine.Fam6
 	}
-	return p.b.ListenUDP(context.Background(), f)
+	ctx := context.Background()
+	route := engine.Route{Destination: netip.AddrPortFrom(m.DstIP.Unmap(), m.DstPort)}
+	if p.b.RouteFor != nil {
+		route = p.b.RouteFor(engine.Flow{Protocol: "udp", Source: netip.AddrPortFrom(m.SrcIP.Unmap(), m.SrcPort), Destination: route.Destination})
+		route.Destination = netip.AddrPortFrom(m.DstIP.Unmap(), m.DstPort)
+	}
+	ctx = engine.WithRoute(ctx, route)
+	pc, err := p.b.ListenUDP(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	if m.DstPort == 53 {
+		return &dnsPacketConn{PacketConn: pc}, nil
+	}
+	return pc, nil
+}
+
+// Short-lived plain DNS exchanges release their relay buffers sooner than QUIC and calls.
+type dnsPacketConn struct{ net.PacketConn }
+
+func (c *dnsPacketConn) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		if sooner := time.Now().Add(5 * time.Second); sooner.Before(t) {
+			t = sooner
+		}
+	}
+	return c.PacketConn.SetReadDeadline(t)
 }
 
 // Tun is the system-wide switch: On creates the adapter and routes, Off removes them. Both are

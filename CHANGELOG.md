@@ -5,6 +5,31 @@ entry here before pushing a version tag.
 
 ## [Unreleased]
 
+### Desktop usability update (0.4.2)
+- Add a per-user Windows installer with Start menu shortcuts and uninstall support, retaining settings and usage history.
+- Use native Desktop Acrylic on supported Windows 11 systems, with readable content surfaces and a solid-display option.
+- Replace promotional headings with function names, collapse detailed explanations and let table wheel input continue into the page at its boundaries.
+- Persist application-rule deletion immediately and clear obsolete matching history.
+- Offer an explicit, skippable first-run bandwidth measurement and manual recalibration, with per-adapter byte budgets, progress, cancellation and metered adapters unselected.
+- Show immediate busy feedback when starting/stopping communication and prevent duplicate actions.
+- Keep rapid telemetry sampling finite so diagnostic reports remain valid JSON.
+
+### Adaptive routing update (0.4.1 desktop)
+- Learn download and upload capacity independently, with optional measured reference speeds and restart persistence on the same network.
+- Predict new-flow completion time from bandwidth headroom, pending work and bounded transfer-size history. Light traffic no longer reserves an entire fast link; saturated links can spill work to another healthy link.
+- Keep tracking a TCP response after a request half-close; retained idle sockets are discounted by activity sampling.
+- Show reference capacities, estimated headroom, directional weights, active/retained flows, workload-model counts and CPU parallelism in diagnostics.
+- Add a calibration-reset control that preserves manual references and existing connections. The runtime can use all available logical CPUs; GPU-vs-CPU routing benchmarks are provided separately.
+
+### Added
+- Windows desktop GUI with dashboard, adapter participation and backup policies, monthly usage budgets and notifications, application routing rules, presets, diagnostics, and ZIP reports. See `docs/DESKTOP.md`.
+- An authenticated loopback desktop control service that runs independently of the GUI.
+
+### Changed
+- New-flow scheduling uses cached busy counts and no temporary tier slices, avoiding a scan of all TCP flows for each new connection.
+- UDP sessions participate in load balancing, release resources exactly once, and have a bounded admission limit. Plain DNS relay sessions expire sooner.
+- TCP attempts reserve time for alternate links within the outer deadline. Stale probe results are discarded after address changes; recreated interfaces use their new index.
+
 ## [0.3.7] - 2026-11-09
 
 ### Fixed

@@ -4,3 +4,7 @@ dist/
 result
 *.syso
 .DS_Store
+.tools/
+desktop/**/bin/
+desktop/**/obj/
+artifacts/

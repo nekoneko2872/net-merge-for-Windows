@@ -257,6 +257,8 @@ func main() {
 		}
 	case "tray":
 		cmdTray(args)
+	case "desktop-engine":
+		cmdDesktop(args)
 	case "run":
 		cmdRun(args)
 	case "on", "off", "quit":

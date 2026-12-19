@@ -51,15 +51,22 @@ type Slot struct {
 	limit                 atomic.Pointer[limitPair] // nil = unlimited; see limit.go
 
 	// guarded by Scheduler.mu
-	weight          [2]float64
-	present         bool
-	state           [2]linkState
-	lastProbe       [2]time.Time
-	downUntil       [2]time.Time
-	lastIn, lastOut [2]int64
-	rateIn, rateOut [2]float64 // bytes/s over the last tick
-	peak            [2]float64 // observed capacity: max recent rateIn+rateOut
-	flows           [2]map[*flowActivity]struct{}
+	weight           [2]float64
+	present          bool
+	state            [2]linkState
+	lastProbe        [2]time.Time
+	downUntil        [2]time.Time
+	lastIn, lastOut  [2]int64
+	rateIn, rateOut  [2]float64 // bytes/s over the last tick
+	peak             [2]float64 // observed capacity: max recent rateIn+rateOut
+	flows            [2]map[*flowActivity]struct{}
+	busyCount        [2]int64
+	rtt              [2]time.Duration
+	bandwidth        [2][2]float64 // observed download/upload capacity, bytes/s
+	bandwidthSamples [2][2]uint32
+	directionWeight  [2][3]float64 // mixed, download, upload
+	sampledBusy      [2]int64
+	pendingWork      [2]float64
 
 	// The adapter's total traffic from the OS's counters (all apps, not only net-merge's flows).
 	linkIn, linkOut         uint64
@@ -70,26 +77,47 @@ type Slot struct {
 // flowActivity separates recent data transfer from long-lived idle sockets. Byte
 // accounting is lock-free; membership and sampled activity are guarded by mu.
 type flowActivity struct {
-	bytes atomic.Int64
-	last  int64
-	idle  time.Duration
+	bytes          atomic.Int64
+	received, sent atomic.Int64
+	finished       atomic.Bool
+	key            string
+	sampled        bool
+	learnedAt      int64
+	reservedUnits  float64
+	last           int64
+	idle           time.Duration
 }
 
 const flowIdleAfter = 2 * time.Second
 
 func (s *Scheduler) track(sl *Slot, f Family) *flowActivity {
+	return s.trackFlow(sl, f, "")
+}
+
+func (s *Scheduler) trackFlow(sl *Slot, f Family, key string) *flowActivity {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a := &flowActivity{}
+	forecast := s.forecastLocked(key, f)
+	a := &flowActivity{key: key, reservedUnits: math.Max(.05, math.Min(16, forecast.Bytes/defaultWorkloadBytes))}
 	if sl.flows[f] == nil {
 		sl.flows[f] = make(map[*flowActivity]struct{})
 	}
 	sl.flows[f][a] = struct{}{}
+	sl.busyCount[f]++
+	sl.pendingWork[f] += a.reservedUnits
 	return a
 }
 
 func (s *Scheduler) untrack(sl *Slot, f Family, a *flowActivity) {
 	s.mu.Lock()
+	if _, ok := sl.flows[f][a]; ok && a.idle < flowIdleAfter {
+		sl.busyCount[f]--
+		if a.sampled {
+			sl.sampledBusy[f]--
+		} else {
+			sl.pendingWork[f] = math.Max(0, sl.pendingWork[f]-a.reservedUnits)
+		}
+	}
 	delete(sl.flows[f], a)
 	s.mu.Unlock()
 }
@@ -97,12 +125,7 @@ func (s *Scheduler) untrack(sl *Slot, f Family, a *flowActivity) {
 func (sl *Slot) busy(f Family) int64 {
 	// Acquired but not yet tracked flows are connecting, and must count too.
 	n := max(int64(0), sl.actF[f].Load()-int64(len(sl.flows[f])))
-	for a := range sl.flows[f] {
-		if a.idle < flowIdleAfter {
-			n++
-		}
-	}
-	return n
+	return n + sl.busyCount[f]
 }
 
 func (sl *Slot) ip(f Family) net.IP {
@@ -114,31 +137,49 @@ func (sl *Slot) ip(f Family) net.IP {
 }
 
 type SlotStats struct {
-	Name              string
-	IP                string
-	IP6               string
-	State             string // IPv4 probe state, "-" if the adapter has no IPv4
-	State6            string
-	Weight, Weight6   float64
-	Present           bool
-	Active, Total     int64
-	Failed            int64
-	BytesIn, BytesOut int64
-	RateIn, RateOut   float64 // through net-merge, both families summed (bytes/s)
-	LinkIn, LinkOut   float64 // through the adapter by any app, from the OS's counters (bytes/s)
-	Peak, Peak6       float64
-	LimitMbps         float64 // cap in Mbit/s, 0 = unlimited
+	AvailableDownloadMbps, AvailableUploadMbps   float64
+	AvailableDownload6Mbps, AvailableUpload6Mbps float64
+	DownloadCapacity6Mbps, UploadCapacity6Mbps   float64
+	DownloadWeight6, UploadWeight6               float64
+	Direction6                                   string
+	Index                                        int
+	RTTMillis, RTT6Millis                        float64
+	LinkBytesIn, LinkBytesOut                    uint64
+	Name                                         string
+	IP                                           string
+	IP6                                          string
+	State                                        string // IPv4 probe state, "-" if the adapter has no IPv4
+	State6                                       string
+	Weight, Weight6                              float64
+	Present                                      bool
+	Active, Total                                int64
+	Failed                                       int64
+	BytesIn, BytesOut                            int64
+	RateIn, RateOut                              float64 // through net-merge, both families summed (bytes/s)
+	LinkIn, LinkOut                              float64 // through the adapter by any app, from the OS's counters (bytes/s)
+	Peak, Peak6                                  float64
+	LimitMbps                                    float64 // cap in Mbit/s, 0 = unlimited
+	DownloadCapacityMbps, UploadCapacityMbps     float64
+	DownloadWeight, UploadWeight                 float64
+	Direction                                    string
+	Busy                                         int64
 }
 
-// Scheduler uses weighted least-busy-flows per address family. Automatic mode
-// discounts idle TCP sockets; static mode
-// retains weighted least-open-flows. Data transfer accounting stays lock-free.
+// Scheduler predicts completion time when directional capacity is known, with
+// weighted least-busy exploration otherwise. Static mode uses weighted open-flow
+// counts. Data transfer accounting stays lock-free.
 type Scheduler struct {
-	mu     sync.Mutex
-	slots  []*Slot
-	auto   bool
-	limits map[string]float64 // adapter name -> Mbit/s, 0 or absent = unlimited
-	now    func() time.Time
+	mu            sync.Mutex
+	slots         []*Slot
+	auto          bool
+	limits        map[string]float64 // adapter name -> Mbit/s, 0 or absent = unlimited
+	now           func() time.Time
+	policies      map[string]LinkPolicy
+	phase         [2]TrafficDirection
+	directionIdle [2]time.Duration
+	history       map[string]workloadHistory
+	historyKeys   [workloadHistoryLimit]string
+	historyNext   int
 }
 
 func NewScheduler(nics []nics.Nic) *Scheduler {
@@ -224,7 +265,7 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 		na := normAddr(n)
 		var found *Slot
 		for _, sl := range s.slots {
-			if sl.key == n.Name {
+			if sl.key == n.Name && sl.Index == n.Index {
 				found = sl
 				break
 			}
@@ -250,6 +291,8 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 				found.state[f] = stateUnknown
 				found.lastProbe[f], found.downUntil[f] = time.Time{}, time.Time{}
 				found.peak[f] = 0
+				found.bandwidth[f] = [2]float64{}
+				found.bandwidthSamples[f] = [2]uint32{}
 				if s.auto {
 					found.weight[f] = 1
 				}
@@ -272,7 +315,7 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 const minMeasuredPeak = 50_000
 
 // Tick samples flow activity and throughput per family. Automatic weights follow
-// smoothed capacity estimates (floored at 0.05). Until all links are measured,
+// smoothed directional capacity estimates. Until all links are measured,
 // weights stay equal. Quiet links retain capacity, while stale low estimates
 // recover up to half the best link's capacity so they can be measured again.
 func (s *Scheduler) Tick(dt time.Duration) {
@@ -316,14 +359,30 @@ func (s *Scheduler) Tick(dt time.Duration) {
 		live, measured := 0, true
 		idle := map[*Slot]bool{}
 		for _, sl := range s.slots {
+			sl.busyCount[f] = 0
+			sl.sampledBusy[f] = 0
+			sl.pendingWork[f] = 0
 			for a := range sl.flows[f] {
 				n := a.bytes.Load()
 				if n != a.last {
 					a.idle = 0
+					a.sampled = true
 				} else {
 					a.idle += dt
 				}
 				a.last = n
+				if a.idle < flowIdleAfter {
+					sl.busyCount[f]++
+					if a.sampled {
+						sl.sampledBusy[f]++
+					} else {
+						sl.pendingWork[f] += a.reservedUnits
+					}
+				}
+				if a.key != "" && n >= 1<<20 && n >= max(1<<20, a.learnedAt*2) {
+					s.learnWorkloadLocked(a)
+					a.learnedAt = n
+				}
 			}
 			in, out := sl.bytesIn[f].Load(), sl.bytesOut[f].Load()
 			sl.rateIn[f] = float64(in-sl.lastIn[f]) / sec
@@ -377,6 +436,7 @@ func (s *Scheduler) Tick(dt time.Duration) {
 			}
 		}
 	}
+	s.updateBandwidthLocked(sec)
 }
 
 // Acquire picks an IPv4 NIC for a new flow, skipping the ones in skip. The caller must Release it.
@@ -385,18 +445,38 @@ func (s *Scheduler) Release(sl *Slot)                       { s.ReleaseFor(sl, F
 
 // AcquireFor picks a NIC that has an address of the given family.
 func (s *Scheduler) AcquireFor(f Family, skip map[string]struct{}) *Slot {
+	return s.AcquireRoute(f, skip, Route{})
+}
+
+func (s *Scheduler) AcquireRoute(f Family, skip map[string]struct{}, route Route) *Slot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	// Tiers: 0 = probed up, 1 = not probed yet, 2 = probe failed or link error cooldown.
 	// Only the best non-empty tier is used, so a dead tether gets no flows but, if every NIC
 	// looks dead, flows still go somewhere rather than nowhere.
-	var tiers [3][]*Slot
-	for _, sl := range s.slots {
+	if len(s.slots) == 0 {
+		return nil
+	}
+	start := rand.IntN(len(s.slots))
+	var best *Slot
+	bestTier, bestScore := 100, math.Inf(1)
+	forecast := s.forecastLocked(route.workloadKey, f)
+	forecastReady := s.auto && !route.LowLatency && s.forecastReadyLocked(f, forecast)
+	for i := range s.slots {
+		sl := s.slots[(start+i)%len(s.slots)]
 		if !sl.present || sl.ip(f) == nil {
 			continue
 		}
 		if _, no := skip[sl.key]; no {
+			continue
+		}
+		p := s.policies[sl.key]
+		if p.Mode == "excluded" || p.Blocked {
+			continue
+		}
+		preferred := route.Adapter != "" && sl.key == route.Adapter
+		if route.Adapter != "" && !preferred && !route.Fallback {
 			continue
 		}
 		t := 1
@@ -406,32 +486,45 @@ func (s *Scheduler) AcquireFor(f Family, skip map[string]struct{}) *Slot {
 		case sl.state[f] == stateUp:
 			t = 0
 		}
-		tiers[t] = append(tiers[t], sl)
-	}
-	var pool []*Slot
-	for _, tier := range tiers {
-		if len(tier) > 0 {
-			pool = tier
-			break
+		t *= 8
+		if route.Adapter != "" && !preferred {
+			t += 4
 		}
-	}
-	if len(pool) == 0 {
-		return nil
-	}
-	// Random start so ties don't resonate with the arrival pattern (a rotating counter can
-	// lock onto e.g. "every third flow is a short DNS-like one" and starve an adapter).
-	start := rand.IntN(len(pool))
-	var best *Slot
-	bestScore := math.Inf(1)
-	for i := range pool {
-		sl := pool[(start+i)%len(pool)]
+		if p.Mode == "backup" {
+			t += 2
+		}
+		if route.SaveData && p.Metered {
+			t++
+		}
 		load := sl.actF[f].Load()
 		if s.auto {
 			load = sl.busy(f)
 		}
-		if score := float64(load+1) / sl.weight[f]; score < bestScore {
-			best, bestScore = sl, score
+		weight := math.Max(0.001, sl.weight[f])
+		score := float64(load+1) / weight
+		if s.auto {
+			// An idle healthy link must be usable even when its initial sample was low.
+			// Adding one here makes an idle 0.05-weight link wait behind 20 busy flows.
+			score = float64(load) / weight
+			if forecastReady {
+				if predicted, ok := s.completionScoreLocked(sl, f, forecast); ok {
+					score = predicted
+				}
+			}
 		}
+		if route.LowLatency {
+			rtt := sl.rtt[f].Seconds()
+			if rtt <= 0 {
+				rtt = 1
+			}
+			score = rtt * math.Sqrt(float64(load+1))
+		}
+		if t < bestTier || t == bestTier && (score < bestScore || s.auto && !route.LowLatency && score == bestScore && best != nil && sl.weight[f] > best.weight[f]) {
+			best, bestScore, bestTier = sl, score, t
+		}
+	}
+	if best == nil {
+		return nil
 	}
 	best.active.Add(1)
 	best.actF[f].Add(1)
@@ -444,7 +537,8 @@ func (s *Scheduler) V6Usable() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, sl := range s.slots {
-		if sl.present && sl.ip(Fam6) != nil && sl.state[Fam6] != stateDown {
+		p := s.policies[sl.key]
+		if sl.present && p.Mode != "excluded" && !p.Blocked && sl.ip(Fam6) != nil && sl.state[Fam6] != stateDown {
 			return true
 		}
 	}
@@ -459,7 +553,8 @@ func (s *Scheduler) V6CoversAll() bool {
 	defer s.mu.Unlock()
 	any6 := false
 	for _, sl := range s.slots {
-		if !sl.present {
+		p := s.policies[sl.key]
+		if !sl.present || p.Mode == "excluded" || p.Blocked {
 			continue
 		}
 		has6 := sl.ip(Fam6) != nil && sl.state[Fam6] != stateDown
@@ -505,6 +600,13 @@ func (s *Scheduler) Snapshot() []SlotStats {
 	for _, sl := range s.slots {
 		a := sl.addr.Load()
 		st := SlotStats{
+			AvailableDownloadMbps: s.availableBandwidthLocked(sl, Fam4, 0, s.capacityLocked(sl, Fam4, 0)) / bytesPerMbit, AvailableUploadMbps: s.availableBandwidthLocked(sl, Fam4, 1, s.capacityLocked(sl, Fam4, 1)) / bytesPerMbit,
+			AvailableDownload6Mbps: s.availableBandwidthLocked(sl, Fam6, 0, s.capacityLocked(sl, Fam6, 0)) / bytesPerMbit, AvailableUpload6Mbps: s.availableBandwidthLocked(sl, Fam6, 1, s.capacityLocked(sl, Fam6, 1)) / bytesPerMbit,
+			DownloadCapacity6Mbps: s.capacityLocked(sl, Fam6, 0) / bytesPerMbit, UploadCapacity6Mbps: s.capacityLocked(sl, Fam6, 1) / bytesPerMbit, DownloadWeight6: sl.directionWeight[Fam6][TrafficDownload], UploadWeight6: sl.directionWeight[Fam6][TrafficUpload], Direction6: s.phase[Fam6].String(),
+			DownloadCapacityMbps: s.capacityLocked(sl, Fam4, 0) / bytesPerMbit, UploadCapacityMbps: s.capacityLocked(sl, Fam4, 1) / bytesPerMbit,
+			DownloadWeight: sl.directionWeight[Fam4][TrafficDownload], UploadWeight: sl.directionWeight[Fam4][TrafficUpload], Direction: s.phase[Fam4].String(), Busy: sl.busy(Fam4) + sl.busy(Fam6),
+			Index: sl.Index, RTTMillis: float64(sl.rtt[Fam4]) / float64(time.Millisecond), RTT6Millis: float64(sl.rtt[Fam6]) / float64(time.Millisecond),
+			LinkBytesIn: sl.linkIn, LinkBytesOut: sl.linkOut,
 			Name: sl.Name, State: "-", State6: "-", Present: sl.present,
 			Weight: sl.weight[Fam4], Weight6: sl.weight[Fam6],
 			Active: sl.active.Load(), Total: sl.total.Load(), Failed: sl.failed.Load(),

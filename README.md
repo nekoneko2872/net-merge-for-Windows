@@ -4,6 +4,9 @@
 
 <h1 align="center">net-merge</h1>
 
+Windows desktop extension: Japanese dashboard, adapter and data-budget settings, per-app routing,
+presets and diagnostics. Build with `scripts/build-desktop.ps1`; see [Desktop guide](docs/DESKTOP.md).
+
 <p align="center">
   <strong>Use all your internet connections at the same time.</strong><br>
   Combine Wi-Fi, Ethernet and phone hotspots, so downloads, games and browsers get the speed of every connection added up.
