@@ -22,7 +22,9 @@ public sealed partial class MainWindow
     CancellationTokenSource? updateOperation;
     DesktopReleaseClient.Release? available;
     TextBlock? updateDescription;
-    Button? checkButton, downloadButton, cancelButton;
+    Button? checkButton, installButton, downloadButton, cancelButton;
+    internal bool AllowOneClickUpdates { get; set; }
+    internal UpdateInstall? PendingUpdate { get; private set; }
     bool autoUpdateCheck = true, updateClosed, downloading;
     DateTimeOffset lastAttempt;
     string updateStatus = "まだ確認していません。";
@@ -70,6 +72,8 @@ public sealed partial class MainWindow
         };
         updateDescription = Text(updateStatus, 13, Muted);
         checkButton = UpdateButton("今すぐ確認", () => CheckRelease(true));
+        installButton = UpdateButton("更新して再起動", InstallUpdate);
+        installButton.Tag = "primary";
         downloadButton = UpdateButton("最新版のインストーラーを保存…", SaveUpdate);
         cancelButton = UpdateButton("中止", () => { updateOperation?.Cancel(); return Task.CompletedTask; });
         var official = UpdateButton("公式リリースをブラウザーで開く", () =>
@@ -79,10 +83,10 @@ public sealed partial class MainWindow
             return Task.CompletedTask;
         });
         var actions = new WrapPanel();
-        foreach (var b in new[] { checkButton, downloadButton, cancelButton, official }) actions.Children.Add(b);
+        foreach (var b in new[] { checkButton, installButton, downloadButton, cancelButton, official }) actions.Children.Add(b);
         PaintUpdateStatus();
         return Card(Stack(Text($"アプリの更新 · 現在 {InstalledVersion}", 17, Ink, FontWeights.SemiBold),
-            auto, updateDescription, actions, Text("自動でダウンロード・実行・インストールはしません。保存時にGitHubのSHA-256と照合しますが、発行元のコード署名の検証ではありません。", 13, Muted)));
+            auto, updateDescription, actions, Text("「更新して再起動」は署名付きの公式版のみ。押すと、検証後に通信エンジンを終了するため接続が一時的に切れます。更新後は管理者確認や「通信を開始」が必要な場合があります。自動確認だけではダウンロードも実行もしません。", 13, Muted)));
     }
 
     static Button UpdateButton(string label, Func<Task> click)
@@ -95,9 +99,12 @@ public sealed partial class MainWindow
 
     void PaintUpdateStatus()
     {
-        if (updateDescription == null || checkButton == null || downloadButton == null || cancelButton == null) return;
+        if (updateDescription == null || checkButton == null || installButton == null || downloadButton == null || cancelButton == null) return;
         updateDescription.Text = updateStatus;
         checkButton.IsEnabled = updateOperation == null;
+        installButton.IsEnabled = updateOperation == null && AllowOneClickUpdates && connected &&
+            UpdateInstall.PinnedKey != null && available is { Digest: not null, SignatureUrl: not null } &&
+            UpdateInstall.FindInstalledDirectory() != null;
         downloadButton.IsEnabled = updateOperation == null && available?.Digest != null;
         cancelButton.Visibility = downloading ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -122,7 +129,10 @@ public sealed partial class MainWindow
             {
                 available = latest;
                 updateStatus = $"新しいWindows版 {latest.Version}（{latest.Size / 1048576.0:F1} MiB）を取得できます。"
-                    + (latest.Digest == null ? " SHA-256情報がないため、公式リリースを確認してください。" : "");
+                    + (latest.Digest == null ? " SHA-256情報がないため、公式リリースを確認してください。"
+                        : latest.SignatureUrl == null ? " 配布元の署名がないため、保存のみ可能です。"
+                        : !AllowOneClickUpdates || UpdateInstall.PinnedKey == null || UpdateInstall.FindInstalledDirectory() == null
+                        ? " この起動方法・インストールでは、保存のみ可能です。" : "");
                 if (!manual) tray.ShowBalloonTip(5000, "NetMergeの更新", $"{latest.Version} が公開されました。「設定」で確認できます。", System.Windows.Forms.ToolTipIcon.Info);
             }
             else updateStatus = latest.Version == InstalledVersion ? $"最新版です（{latest.Version}）。" : $"現在のバージョンは公開安定版 {latest.Version} より新しいため、更新は不要です。";
@@ -148,6 +158,63 @@ public sealed partial class MainWindow
         catch (OperationCanceledException) when (op.IsCancellationRequested) { updateStatus = "ダウンロードを中止しました。"; }
         catch (Exception e) { updateStatus = ErrorText(e); }
         finally { updateOperation = null; downloading = false; PaintUpdateStatus(); ScheduleCheck(); }
+    }
+
+    async Task InstallUpdate()
+    {
+        var release = available;
+        var key = UpdateInstall.PinnedKey;
+        if (updateClosed || updateOperation != null || working || !connected || !AllowOneClickUpdates ||
+            key == null || release is not { Digest: not null, SignatureUrl: not null } || release.Version <= InstalledVersion) return;
+        var installedDirectory = UpdateInstall.FindInstalledDirectory();
+        if (installedDirectory == null) return;
+        using var op = new CancellationTokenSource();
+        updateOperation = op;
+        downloading = true;
+        updateStatus = $"{release.Version} の配布元署名を確認してダウンロード中…";
+        PaintUpdateStatus();
+        DirectoryInfo? stage = null;
+        UpdateInstall? prepared = null;
+        bool closingForInstall = false;
+        try
+        {
+            stage = Directory.CreateTempSubdirectory("netmerge-update-");
+            var path = await releases.DownloadForInstallAsync(release, InstalledVersion, key, stage.FullName, op.Token);
+            prepared = await UpdateInstall.PrepareAsync(path, installedDirectory, release.Digest, op.Token);
+            op.Token.ThrowIfCancellationRequested();
+            if (updateClosed || working || !connected || UpdateInstall.FindInstalledDirectory() != installedDirectory)
+                throw new InvalidOperationException("別の操作が実行中かインストール先が変わりました。操作完了後にもう一度更新してください。");
+            // No user-network disruption until both the payload and independent signature have been verified.
+            closingForInstall = true;
+            downloading = false;
+            working = true;
+            SetBusy(true, "通信エンジンの終了を待っています…");
+            updateStatus = "通信エンジンの終了を待っています…";
+            PaintUpdateStatus();
+            await engine.StopForUpdate();
+            PendingUpdate = prepared;
+            prepared = null;
+            CloseApplication();
+        }
+        catch (OperationCanceledException) when (op.IsCancellationRequested) { updateStatus = "ダウンロードを中止しました。"; }
+        catch (Exception e)
+        {
+            updateStatus = closingForInstall ? "通信エンジンの終了を確認できなかったため、更新を中止しました。「再接続」して再試行してください。"
+                : e is InvalidOperationException ? e.Message : ErrorText(e);
+        }
+        finally
+        {
+            prepared?.Dispose();
+            if (PendingUpdate == null && stage != null)
+            {
+                try { stage.Delete(recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+            updateOperation = null;
+            downloading = false;
+            if (!updateClosed && closingForInstall) { working = false; SetBusy(false, ""); }
+            PaintUpdateStatus();
+            ScheduleCheck();
+        }
     }
 
     static string ErrorText(Exception e) => e switch

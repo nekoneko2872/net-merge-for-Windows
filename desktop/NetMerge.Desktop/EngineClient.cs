@@ -6,6 +6,8 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Threading;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Threading.Tasks;
 
 namespace NetMerge.Desktop;
@@ -17,6 +19,7 @@ public sealed class EngineClient : IDisposable
     readonly string directory;
     readonly bool inspect;
     Uri? baseURL;
+    int? attachedPid;
     Task<Process?>? launch;
     public EngineClient(string dir, bool readOnly) { directory = dir; inspect = readOnly; }
     public async Task ConnectAsync()
@@ -47,7 +50,9 @@ public sealed class EngineClient : IDisposable
             baseURL = url; http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", s.Token);
             using var timeout = new CancellationTokenSource(1000);
             using var response = await http.GetAsync(Endpoint("/api/status"), timeout.Token);
-            return response.IsSuccessStatusCode;
+            if (!response.IsSuccessStatusCode) return false;
+            attachedPid = s.PID;
+            return true;
         }
         catch { return false; }
     }
@@ -59,5 +64,26 @@ public sealed class EngineClient : IDisposable
     public async Task<T> Post<T>(string path) { using var response = await http.PostAsJsonAsync(Endpoint(path), new { }, Json); await Check(response); return (await response.Content.ReadFromJsonAsync<T>(Json))!; }
     public async Task<byte[]> Report(bool includePrivate) { using var response = await http.GetAsync(Endpoint("/api/report?private=" + includePrivate.ToString().ToLowerInvariant())); await Check(response); return await response.Content.ReadAsByteArrayAsync(); }
     static async Task Check(HttpResponseMessage response) { if (response.IsSuccessStatusCode) return; string text = await response.Content.ReadAsStringAsync(); try { using var json = JsonDocument.Parse(text); if (json.RootElement.TryGetProperty("error", out var e)) text = e.GetString() ?? text; } catch { } throw new InvalidOperationException(text); }
+    const uint Synchronize = 0x00100000, WaitSucceeded = 0, WaitTimedOut = 0x00000102;
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeWaitHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(SafeWaitHandle process, uint milliseconds);
+
+    internal async Task StopForUpdate()
+    {
+        if (attachedPid is not int pid || pid <= 0 || pid == Environment.ProcessId)
+            throw new InvalidOperationException("通信エンジンの終了を確認できません。再接続してやり直してください。");
+        // The engine may be elevated. Request only the wait right, and acquire the
+        // handle before signalling shutdown (the response is not proof of exit).
+        using var process = OpenProcess(Synchronize, false, pid);
+        if (process.IsInvalid || WaitForSingleObject(process, 0) != WaitTimedOut)
+            throw new InvalidOperationException("通信エンジンの終了を監視できません。再接続してやり直してください。");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var response = await http.PostAsJsonAsync(Endpoint("/api/shutdown"), new { }, Json, timeout.Token);
+        response.EnsureSuccessStatusCode();
+        if (await Task.Run(() => WaitForSingleObject(process, 20000)) != WaitSucceeded)
+            throw new InvalidOperationException("通信エンジンの終了を確認できませんでした。");
+    }
     public void Dispose() => http.Dispose();
 }

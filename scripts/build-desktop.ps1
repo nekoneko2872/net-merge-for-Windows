@@ -1,6 +1,7 @@
 param(
-    [string]$Version = '0.4.3-desktop',
+    [string]$Version = '0.4.4-desktop',
     [string]$Go = 'go',
+    [string]$UpdatePublicKey = $env:NETMERGE_UPDATE_PUBLIC_KEY,
     [string]$OutputDirectory = 'dist\desktop',
     [switch]$FrameworkDependent,
     [switch]$SkipDriver,
@@ -15,7 +16,8 @@ try {
     & $Go build -trimpath -ldflags "-s -w -H=windowsgui -X main.version=$Version" -o (Join-Path $output 'net-merge.exe') ./cmd/net-merge
     if ($LASTEXITCODE -ne 0) { throw 'Go engine build failed' }
     $contained = if ($FrameworkDependent) { 'false' } else { 'true' }
-    dotnet publish desktop\NetMerge.Desktop -c Release -r win-x64 --self-contained $contained "-p:Version=$Version" -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $output --nologo
+    if ($UpdatePublicKey -and $UpdatePublicKey -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'UpdatePublicKey must be Base64 DER SPKI.' }
+    dotnet publish desktop\NetMerge.Desktop -c Release -r win-x64 --self-contained $contained "-p:Version=$Version" "-p:NetMergeUpdatePublicKey=$UpdatePublicKey" -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $output --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Desktop publish failed' }
     if (-not $SkipDriver) { & "$PSScriptRoot\fetch-wintun.ps1" -OutDir $output }
     Copy-Item -LiteralPath LICENSE,THIRD-PARTY-NOTICES.md -Destination $output -Force

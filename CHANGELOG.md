@@ -5,6 +5,11 @@ entry here before pushing a version tag.
 
 ## [Unreleased]
 
+## [0.4.4]
+
+- Verify a detached release signature before offering one-click updates in the installed Windows app.
+- Stop the engine and wait for its exit before installing; reopen the app after an in-app update.
+
 ## [0.4.3] - 2026-12-20
 
 - Add GitHub release checks and verified installer downloads to Windows Settings.

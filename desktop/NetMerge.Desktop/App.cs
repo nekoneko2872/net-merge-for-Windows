@@ -19,6 +19,16 @@ public static class App
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.DispatcherUnhandledException += (s, e) => { MessageBox.Show(e.Exception.Message, "NetMerge"); e.Handled = true; };
         var window = new MainWindow(new EngineClient(dir, inspect), inspect,args.Contains("--merge"));
+        window.AllowOneClickUpdates = !inspect && !args.Contains("--preview") && pos < 0;
         app.MainWindow = window; app.Run(window);
+        using var update = window.PendingUpdate;
+        if (update != null)
+        {
+            // Release the installer AppMutex before handing off. The setup then
+            // waits for this exact UI process to exit before replacing its files.
+            mutex.ReleaseMutex();
+            mutex.Dispose();
+            update.Start();
+        }
     }
 }

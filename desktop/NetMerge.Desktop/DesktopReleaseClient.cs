@@ -17,7 +17,7 @@ internal sealed class DesktopReleaseClient : IDisposable
     const string Api = "https://api.github.com/repos/nekoneko2872/net-merge-for-Windows/releases/latest";
     const int MetadataLimit = 512 * 1024;
     internal const long AssetLimit = 256L * 1024 * 1024;
-    internal sealed record Release(Version Version, string Name, Uri Url, long Size, byte[]? Digest);
+    internal sealed record Release(Version Version, string Tag, string Name, Uri Url, long Size, byte[]? Digest, Uri? SignatureUrl);
     readonly HttpClient http;
 
     internal DesktopReleaseClient(HttpMessageHandler? handler = null)
@@ -50,10 +50,25 @@ internal sealed class DesktopReleaseClient : IDisposable
             throw new InvalidDataException("Windows版のバージョンを判別できません。");
         string name = $"net-merge-desktop-setup-{number}-win-x64.exe";
         var uri = new Uri($"{Repository}/releases/download/{tag}/{name}");
+        var signatureUri = new Uri(uri.AbsoluteUri + ".update-sig");
+        Uri? foundSignature = null;
+        bool seenSignature = false;
         Release? found = null;
         foreach (var a in root.GetProperty("assets").EnumerateArray())
         {
-            if (a.GetProperty("name").GetString() != name) continue;
+            string? assetName = a.GetProperty("name").GetString();
+            if (assetName == name + ".update-sig")
+            {
+                // A broken optional signature must disable install, not break manual save.
+                foundSignature = !seenSignature && a.TryGetProperty("size", out var signatureSize) &&
+                    signatureSize.ValueKind == JsonValueKind.Number && signatureSize.TryGetInt64(out long count) && count > 0 && count <= UpdateTrust.SignatureLimit &&
+                    a.TryGetProperty("state", out var state) && state.ValueKind == JsonValueKind.String && state.GetString() == "uploaded" &&
+                    a.TryGetProperty("browser_download_url", out var signatureUrl) && signatureUrl.ValueKind == JsonValueKind.String &&
+                    signatureUrl.GetString() == signatureUri.AbsoluteUri ? signatureUri : null;
+                seenSignature = true;
+                continue;
+            }
+            if (assetName != name) continue;
             long size = a.GetProperty("size").GetInt64();
             if (found != null || a.GetProperty("browser_download_url").GetString() != uri.AbsoluteUri
                 || size <= 0 || size > AssetLimit || a.GetProperty("state").GetString() != "uploaded")
@@ -66,9 +81,27 @@ internal sealed class DesktopReleaseClient : IDisposable
                     throw new InvalidDataException("SHA-256情報が不正です。");
                 hash = Convert.FromHexString(digest[7..]);
             }
-            found = new Release(v, name, uri, size, hash);
+            found = new Release(v, tag!, name, uri, size, hash, null);
         }
-        return found ?? throw new InvalidDataException("Windows x64 Desktopの配布ファイルが見つかりません。");
+        return (found ?? throw new InvalidDataException("Windows x64 Desktopの配布ファイルが見つかりません。")) with { SignatureUrl = foundSignature };
+    }
+
+    internal async Task<string> DownloadForInstallAsync(Release release, Version installed, string pinnedKey, string directory, CancellationToken cancel)
+    {
+        if (release.Version <= installed || release.Digest == null || release.SignatureUrl == null || !UpdateTrust.HasKey(pinnedKey))
+            throw new InvalidDataException("配布元の署名がある新しいバージョンのみ、ここから更新できます。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        using (var r = await GetAsset(release.SignatureUrl, timeout.Token).ConfigureAwait(false))
+        {
+            r.EnsureSuccessStatusCode();
+            if (r.Content.Headers.ContentLength > UpdateTrust.SignatureLimit) throw new InvalidDataException("配布元の署名が大きすぎます。");
+            using var body = new MemoryStream();
+            await CopyBounded(r, body, UpdateTrust.SignatureLimit, null, timeout.Token).ConfigureAwait(false);
+            // Fail before downloading the large installer if the independent trust proof is bad.
+            UpdateTrust.Verify(release, pinnedKey, body.ToArray());
+        }
+        return await DownloadAsync(release, directory, cancel).ConfigureAwait(false);
     }
 
     internal async Task<string> DownloadAsync(Release release, string directory, CancellationToken cancel)

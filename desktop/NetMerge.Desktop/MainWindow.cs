@@ -122,7 +122,8 @@ public sealed partial class MainWindow : Window
     }
     void ShowWindow() { Show(); WindowState = WindowState.Normal; Activate(); _ = Refresh(); }
     async Task Save() { await engine.Put("/api/settings", settings); ShowMessage("設定を保存しました。新しい通信から適用します。"); await Refresh(); }
-    async Task Quit() { if (connected) await engine.Post("/api/shutdown", new { }); quitting = true; timer.Stop(); tray.Visible = false; tray.Dispose(); engine.Dispose(); Close(); Application.Current.Shutdown(); }
+    async Task Quit() { if (connected) await engine.Post("/api/shutdown", new { }); CloseApplication(); }
+    void CloseApplication() { quitting = true; timer.Stop(); tray.Visible = false; tray.Dispose(); engine.Dispose(); Close(); Application.Current.Shutdown(); }
     void Navigate(string page)
     {
         selectedPage = page;

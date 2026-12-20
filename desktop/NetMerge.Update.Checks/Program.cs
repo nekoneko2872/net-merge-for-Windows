@@ -82,6 +82,50 @@ try
     await Reject(() => longBody.DownloadAsync(rel,dir,default), "oversized chunked transfer");
     using var noRelease = Fake(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
     await Reject(() => noRelease.CheckAsync(default), "unavailable release");
+    string signatureUrl = url + ".update-sig";
+    object signatureAsset = Asset(null, name + ".update-sig", signatureUrl, 100);
+    string signedMeta = Meta([Asset(digest), signatureAsset]);
+    using var trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    using var wrongCurve = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+    string pin = Convert.ToBase64String(trusted.ExportSubjectPublicKeyInfo());
+    string otherPin = Convert.ToBase64String(other.ExportSubjectPublicKeyInfo());
+    Check(UpdateTrust.HasKey(pin) && !UpdateTrust.HasKey("not a key") &&
+        !UpdateTrust.HasKey(Convert.ToBase64String(wrongCurve.ExportSubjectPublicKeyInfo())), "strict pinned P-256 SPKI");
+    byte[] Sign(DesktopReleaseClient.Release release) =>
+        System.Text.Encoding.ASCII.GetBytes(Convert.ToBase64String(trusted.SignData(UpdateTrust.Payload(release),
+            HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)) + "\n");
+
+    using var signed = Fake(_ => Json(signedMeta),
+        req => { Check(req.RequestUri!.AbsoluteUri == signatureUrl, "fixed detached signature URL"); return Payload(Sign(rel)); },
+        req => { Check(req.RequestUri!.AbsoluteUri == url, "installer downloaded only after signature checks"); return Payload(bytes); });
+    var signedRelease = await signed.CheckAsync(default);
+    Check(signedRelease.SignatureUrl?.AbsoluteUri == signatureUrl, "signature selected");
+    Check(System.Text.Encoding.UTF8.GetString(UpdateTrust.Payload(signedRelease)) ==
+        $"NetMerge Desktop update v1\n{tag}\n{name}\n{bytes.Length}\n{digest[7..].ToLowerInvariant()}\n", "canonical payload wire format");
+    string staged = await signed.DownloadForInstallAsync(signedRelease, new Version("0.4.3"), pin, dir, default);
+    Check(File.Exists(staged) && (await File.ReadAllBytesAsync(staged)).SequenceEqual(bytes), "valid signature + hash stages bytes");
+    File.Delete(staged);
+    using var noNetwork = Fake();
+    await Reject(() => noNetwork.DownloadForInstallAsync(rel, new Version("0.4.3"), pin, dir, default), "unsigned release rejected before download");
+    await Reject(() => noNetwork.DownloadForInstallAsync(signedRelease, signedRelease.Version, pin, dir, default), "same version rejected");
+    await Reject(() => noNetwork.DownloadForInstallAsync(signedRelease, new Version("1.0.0"), pin, dir, default), "downgrade rejected");
+    await Reject(() => noNetwork.DownloadForInstallAsync(signedRelease, new Version("0.4.3"), "", dir, default), "unconfigured pin");
+    foreach (var bad in new[] { Sign(rel with { Tag = "windows-v9.0.0" }), Sign(rel with { Name = "another.exe" }),
+        Sign(rel with { Size = rel.Size + 1 }), Sign(rel with { Digest = new byte[32] }), "bad base64"u8.ToArray(),
+        new byte[UpdateTrust.SignatureLimit + 1] })
+    {
+        using var tampered = Fake(_ => Payload(bad));
+        await Reject(() => tampered.DownloadForInstallAsync(signedRelease, new Version("0.4.3"), pin, dir, default), "tampered signature or release metadata");
+    }
+    using var wrongPin = Fake(_ => Payload(Sign(rel)));
+    await Reject(() => wrongPin.DownloadForInstallAsync(signedRelease, new Version("0.4.3"), otherPin, dir, default), "untrusted maintainer key");
+    using var changedBytes = Fake(_ => Payload(Sign(rel)), _ => Payload(new byte[bytes.Length]));
+    await Reject(() => changedBytes.DownloadForInstallAsync(signedRelease, new Version("0.4.3"), pin, dir, default), "signed digest cannot authorize changed bytes");
+    using var duplicateSignature = Fake(_ => Json(Meta([Asset(digest), signatureAsset, signatureAsset])));
+    Check((await duplicateSignature.CheckAsync(default)).SignatureUrl == null, "ambiguous signature never authorizes install");
+    using var offOriginSignature = Fake(_ => Json(Meta([Asset(digest), Asset(null, name + ".update-sig", "https://example.com/sig", 100)])));
+    Check((await offOriginSignature.CheckAsync(default)).SignatureUrl == null, "untrusted signature asset URL never authorizes install");
     Check(Directory.GetFiles(dir).Length == 0, "failure never publishes or leaves a partial");
     Console.WriteLine($"PASS: {passed} release/update checks");
 }
