@@ -1,6 +1,6 @@
 ; The desktop distribution is independent of the upstream tray installer.
 #ifndef Version
-  #define Version "0.4.2"
+  #define Version "0.4.3"
 #endif
 #ifndef DesktopDir
   #define DesktopDir "dist\desktop"
@@ -11,7 +11,7 @@ AppId={{DC066D36-62B9-41D2-873D-98F21204B80E}
 AppName=NetMerge Desktop
 AppVersion={#Version}
 AppPublisher=NetMerge Desktop contributors
-AppSupportURL=https://github.com/net-merge/net-merge
+AppSupportURL=https://github.com/nekoneko2872/net-merge-for-Windows
 VersionInfoVersion={#Version}
 VersionInfoDescription=NetMerge Desktop Installer
 DefaultDirName={localappdata}\Programs\NetMerge

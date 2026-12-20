@@ -54,6 +54,7 @@ type Slot struct {
 	weight           [2]float64
 	present          bool
 	state            [2]linkState
+	probeHints       [2]probeHint
 	lastProbe        [2]time.Time
 	downUntil        [2]time.Time
 	lastIn, lastOut  [2]int64
@@ -462,7 +463,7 @@ func (s *Scheduler) AcquireRoute(f Family, skip map[string]struct{}, route Route
 	var best *Slot
 	bestTier, bestScore := 100, math.Inf(1)
 	forecast := s.forecastLocked(route.workloadKey, f)
-	forecastReady := s.auto && !route.LowLatency && s.forecastReadyLocked(f, forecast)
+	forecastReady := s.auto && !route.LowLatency && s.forecastReadyLocked(f, forecast, now)
 	for i := range s.slots {
 		sl := s.slots[(start+i)%len(s.slots)]
 		if !sl.present || sl.ip(f) == nil {

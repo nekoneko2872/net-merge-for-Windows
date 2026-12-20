@@ -27,6 +27,9 @@ jobs:
         if: runner.os == 'Windows'
         with:
           dotnet-version: '9.0.x'
+      - name: Check Windows desktop updater
+        if: runner.os == 'Windows'
+        run: dotnet run --project desktop/NetMerge.Update.Checks -c Release
       - name: Build Windows desktop
         if: runner.os == 'Windows'
         run: dotnet build desktop/NetMerge.Desktop -c Release --nologo

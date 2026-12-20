@@ -6,7 +6,7 @@ import (
 )
 
 // TCP is bidirectional, so its eventual direction isn't known before it sends data.
-// New flows follow the direction currently carrying most payload traffic. Existing
+// For cold destinations, new flows follow the direction carrying most payload traffic. Existing
 // connections stay pinned; they cannot be migrated when a benchmark changes phases.
 type TrafficDirection int
 
@@ -27,17 +27,22 @@ func (d TrafficDirection) String() string {
 }
 
 func (s *Scheduler) bandwidthEligibleLocked(sl *Slot, f Family) bool {
-	p := s.policies[sl.key]
-	return sl.present && sl.ip(f) != nil && p.Mode != "excluded" && !p.Blocked && sl.state[f] != stateDown && !s.now().Before(sl.downUntil[f])
+	return bandwidthEligibleAt(sl, f, s.policies[sl.key], s.now())
+}
+func bandwidthEligibleAt(sl *Slot, f Family, p LinkPolicy, now time.Time) bool {
+	return sl.present && sl.ip(f) != nil && p.Mode != "excluded" && !p.Blocked && sl.state[f] != stateDown && !now.Before(sl.downUntil[f])
 }
 
 func (s *Scheduler) capacityLocked(sl *Slot, f Family, d int) float64 {
-	capacity := sl.bandwidth[f][d]
 	p := s.policies[sl.key]
 	hint := p.DownloadMbps
 	if d == 1 {
 		hint = p.UploadMbps
 	}
+	return capacityWithHint(sl, f, d, hint)
+}
+func capacityWithHint(sl *Slot, f Family, d int, hint float64) float64 {
+	capacity := sl.bandwidth[f][d]
 	if hint > 0 {
 		capacity = hint * bytesPerMbit
 	}

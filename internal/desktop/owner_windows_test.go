@@ -46,7 +46,7 @@ func TestLiveWindowsSocketOwnerAndApplicationRouting(t *testing.T) {
 	s := &Service{hits: map[string]RuleHit{}}
 	cfg := DefaultConfig()
 	cfg.Rules = []AppRule{{Executable: filepath.Base(owner.Executable), Mode: "auto", Enabled: true}, {Executable: owner.Executable, Mode: "pin", Adapter: "B", Enabled: true}}
-	s.routing.Store(&cfg)
+	s.routing.Store(compileRouting(cfg))
 	route := s.routeFor(flow)
 	if route.Adapter != "B" || route.Fallback {
 		t.Fatal("full-path app rule was not applied", route)

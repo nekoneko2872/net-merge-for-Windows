@@ -72,12 +72,25 @@ func parseOwnerTable(out map[endpoint]uint32, data []byte, protocol string, v6 b
 }
 func readOwners() map[endpoint]uint32 {
 	result := map[endpoint]uint32{}
-	parseOwnerTable(result, ownerTable(getTCP, windows.AF_INET, 5), "tcp", false)
-	parseOwnerTable(result, ownerTable(getTCP, windows.AF_INET6, 5), "tcp", true)
-	parseOwnerTable(result, ownerTable(getUDP, windows.AF_INET, 1), "udp", false)
-	parseOwnerTable(result, ownerTable(getUDP, windows.AF_INET6, 1), "udp", true)
+	readProtocolTable(result, "tcp")
+	readProtocolTable(result, "udp")
 	return result
 }
+
+func readProtocolOwners(protocol string) map[endpoint]uint32 {
+	result := map[endpoint]uint32{}
+	readProtocolTable(result, protocol)
+	return result
+}
+func readProtocolTable(result map[endpoint]uint32, protocol string) {
+	proc, class := getTCP, uintptr(5)
+	if protocol == "udp" {
+		proc, class = getUDP, 1
+	}
+	parseOwnerTable(result, ownerTable(proc, windows.AF_INET, class), protocol, false)
+	parseOwnerTable(result, ownerTable(proc, windows.AF_INET6, class), protocol, true)
+}
+
 func processPath(pid uint32) string {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {

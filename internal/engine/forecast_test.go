@@ -149,3 +149,72 @@ func TestTCPWorkloadLearnsTheResponseAfterRequestHalfClose(t *testing.T) {
 		t.Fatal("history finished at half-close before the response", h)
 	}
 }
+
+func TestAcquireRouteTrustsConsistentEndpointOverUnrelatedTraffic(t *testing.T) {
+	// Identical family-wide load, but opposite optimal links for upload and download.
+	s := forecastScheduler()
+	s.SetPolicies(map[string]LinkPolicy{"home": {DownloadMbps: 100, UploadMbps: 10}, "tether": {DownloadMbps: 20, UploadMbps: 60}})
+	train := func(key string, down bool) {
+		a := &flowActivity{key: key}
+		a.record(down, 8<<20)
+		s.finishFlow(a)
+	}
+	pick := func(key, want string) {
+		t.Helper()
+		sl := s.AcquireRoute(Fam4, nil, Route{workloadKey: key})
+		if sl == nil {
+			t.Fatal("no eligible link")
+		}
+		s.Release(sl)
+		if sl.Name != want {
+			t.Fatalf("phase=%s, key=%s: got %s, want %s", s.phase[Fam4], key, sl.Name, want)
+		}
+	}
+	const put, get = "tcp|upload:443", "tcp|download:443"
+	s.phase[Fam4] = TrafficDownload
+	for i := 0; i < 2; i++ {
+		train(put, false)
+		train(get, true)
+	}
+	pick(put, "home") // Two samples still defer to the family phase.
+	train(put, false)
+	train(get, true)
+	pick(put, "tether")
+	pick(get, "home")
+	s.phase[Fam4] = TrafficUpload
+	pick(get, "home")
+	pick("tcp|cold:443", "tether")
+	train(get, false) // Contradictory sample revokes the preference immediately.
+	pick(get, "tether")
+}
+
+func TestDestinationDirectionSwitchOutrunsLongTermAverage(t *testing.T) {
+	for _, oldDown := range []bool{true, false} {
+		s := forecastScheduler()
+		const key = "tcp|switch:443"
+		train := func(down, up int) {
+			a := &flowActivity{key: key}
+			a.record(true, down)
+			a.record(false, up)
+			s.finishFlow(a)
+		}
+		for i := 0; i < 12; i++ {
+			if oldDown {
+				train(100<<10, 0)
+			} else {
+				train(0, 100<<10)
+			}
+		}
+		for i := 0; i < directionConfidence; i++ {
+			if oldDown {
+				train(20<<10, 80<<10)
+			} else {
+				train(80<<10, 20<<10)
+			}
+		}
+		got := s.forecastLocked(key, Fam4).DownloadFraction
+		if oldDown && got > .2 || !oldDown && got < .8 {
+			t.Fatalf("oldDown=%t: recent direction still masked by old transfers: %v", oldDown, got)
+		}
+	}
+}

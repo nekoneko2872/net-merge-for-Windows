@@ -208,7 +208,7 @@ func TestRouteDefaults(t *testing.T) {
 	s := &Service{hits: map[string]RuleHit{}}
 	cfg := DefaultConfig()
 	cfg.Preset = "save-data"
-	s.routing.Store(&cfg)
+	s.routing.Store(compileRouting(cfg))
 	route := s.routeFor(engine.Flow{})
 	if !route.SaveData || !route.Fallback {
 		t.Fatal(route)

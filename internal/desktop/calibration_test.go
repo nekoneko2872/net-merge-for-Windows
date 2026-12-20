@@ -137,7 +137,7 @@ func TestCalibrationAndRuleDeletionPreserveOtherSettingsAfterRestart(t *testing.
 	request.Header.Set("Authorization", "Bearer secret")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != 200 || len(s.routing.Load().Rules) != 0 || len(s.hits) != 0 {
+	if response.Code != 200 || s.routing.Load().hasRules() || len(s.hits) != 0 {
 		t.Fatal("deletion did not publish immediately", response.Body.String())
 	}
 	if err = s.saveCalibration("phone", 60, 10); err != nil {

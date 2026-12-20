@@ -154,8 +154,17 @@ func (b *Balancer) DialTCP(ctx context.Context, host string, port int) (net.Conn
 			return nil, nil, f, &dialError{rep: rep, err: lastErr}
 		}
 		tried[sl.key] = struct{}{}
+		addr := sl.addr.Load()
+		ip := addr.ip4
+		if f == Fam6 {
+			ip = addr.ip6
+		}
+		if ip == nil {
+			b.S.ReleaseFor(sl, f)
+			continue
+		}
 		d := net.Dialer{
-			LocalAddr: &net.TCPAddr{IP: sl.ip(f)},            // binding the source IP pins the flow to this NIC
+			LocalAddr: &net.TCPAddr{IP: ip},                  // binding the source IP pins the flow to this NIC
 			Control:   nics.ForceEgress(sl.Index, f == Fam6), // and this forces egress even if the TUN's routes match
 			Timeout:   b.ConnectTimeout,
 			KeepAlive: 30 * time.Second,
@@ -176,6 +185,8 @@ func (b *Balancer) DialTCP(ctx context.Context, host string, port int) (net.Conn
 		c := classify(err)
 		if c.linkDown {
 			b.S.Fail(sl, f, b.FailCooldown)
+		} else if c.retry && ctx.Err() == nil {
+			b.S.hintProbe(sl, f, addr, host)
 		}
 		rep, lastErr = c.rep, err
 		if !c.retry || ctx.Err() != nil {

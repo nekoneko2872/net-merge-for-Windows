@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
         Closed += (s, e) => windowMaterial?.Dispose();
         tray = new Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "NetMerge", Visible = true };
         var menu = new Forms.ContextMenuStrip(); menu.Items.Add("NetMergeを開く", null, (s, e) => Dispatcher.Invoke(ShowWindow)); menu.Items.Add("一時停止 / 再開", null, (s, e) => Dispatcher.InvokeAsync(async () => await Run(ToggleMerging))); menu.Items.Add("エンジンも終了", null, (s, e) => Dispatcher.InvokeAsync(async () => await Run(Quit))); tray.ContextMenuStrip = menu; tray.DoubleClick += (s, e) => Dispatcher.Invoke(ShowWindow);
+        InitializeUpdates();
         Loaded += async (s, e) => await Run(Connect); timer.Tick += async (s, e) => await Refresh(); IsVisibleChanged += (s, e) => timer.Interval = TimeSpan.FromSeconds(IsVisible && WindowState != WindowState.Minimized ? 2 : 15); StateChanged += (s, e) => timer.Interval = TimeSpan.FromSeconds(IsVisible && WindowState != WindowState.Minimized ? 2 : 15);
         Closing += (s, e) => { if (!quitting) { e.Cancel = true; Hide(); tray.ShowBalloonTip(2500, "NetMerge", "通知領域で動作を続けます。終了するには「エンジンも終了」を選んでください。", Forms.ToolTipIcon.Info); } };
         content.Content=Text("接続を準備しています…",14,Muted);

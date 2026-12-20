@@ -111,6 +111,7 @@ public sealed partial class MainWindow
     UIElement SettingsPage()
     {
         var page = Page("設定");
+        page.Children.Add(UpdateCard());
         var glass = new CheckBox {Content="半透明のガラス表示を使う",IsChecked=windowMaterial?.Enabled??true,IsEnabled=!SystemParameters.HighContrast,Margin=new Thickness(0,12,0,8)};
         glass.Click += (s,e) => { try { windowMaterial?.SetEnabled(glass.IsChecked==true); ShowMessage(glass.IsChecked==true ? "ガラス表示を有効にしました。Windowsの透明効果設定に従って表示します。" : "不透明表示に切り替えました。"); } catch(Exception error) { ShowMessage(error.Message,true); } };
         page.Children.Add(Card(Stack(Text("画面の外観",17,Ink,FontWeights.SemiBold),glass,Text("対応するWindows 11では、ウィンドウの背後をぼかした半透明表示になります。透明効果が使えない環境や高コントラストでは、読みやすい不透明表示へ切り替わります。",13,Muted))));

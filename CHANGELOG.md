@@ -5,6 +5,12 @@ entry here before pushing a version tag.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-20
+
+- Add GitHub release checks and verified installer downloads to Windows Settings.
+- Cache routing rules and Windows process lookups to reduce repeated work during connection selection.
+- Improve direction and transfer-size estimates and check backup probe targets sooner when needed.
+
 ### Desktop usability update (0.4.2)
 - Add a per-user Windows installer with Start menu shortcuts and uninstall support, retaining settings and usage history.
 - Use native Desktop Acrylic on supported Windows 11 systems, with readable content surfaces and a solid-display option.

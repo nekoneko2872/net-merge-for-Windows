@@ -3,14 +3,18 @@ package engine
 import (
 	"math"
 	"strings"
+	"time"
 )
 
 const workloadHistoryLimit = 4096
 const defaultWorkloadBytes = 4 << 20
+const confidentMinority = .2  // at most 20% of the bytes in the opposite direction
+const directionConfidence = 3 // consecutive substantial flows in the same direction
 
 type workloadHistory struct {
 	Bytes, DownloadFraction float64
 	Samples                 uint32
+	directionStreak         int8 // positive for downloads, negative for uploads
 }
 type workloadForecast struct{ Bytes, DownloadFraction float64 }
 
@@ -50,6 +54,15 @@ func (s *Scheduler) learnWorkloadLocked(a *flowActivity) {
 	}
 	size := math.Max(64<<10, math.Min(64<<20, float64(total)))
 	fraction := float64(down) / float64(total)
+	// Do not promote a destination based on handshakes or nearly balanced flows.
+	switch {
+	case total >= 64<<10 && fraction >= 1-confidentMinority:
+		h.directionStreak = min(directionConfidence, max(0, h.directionStreak)+1)
+	case total >= 64<<10 && fraction <= confidentMinority:
+		h.directionStreak = max(-directionConfidence, min(0, h.directionStreak)-1)
+	default:
+		h.directionStreak = 0
+	}
 	if h.Samples == 0 {
 		h.Bytes, h.DownloadFraction = size, fraction
 	} else {
@@ -75,9 +88,21 @@ func (s *Scheduler) forecastLocked(key string, f Family) workloadForecast {
 	result := workloadForecast{Bytes: defaultWorkloadBytes, DownloadFraction: .5}
 	if h, ok := s.history[key]; ok && h.Samples > 0 {
 		result.Bytes, result.DownloadFraction = h.Bytes, h.DownloadFraction
+		// A busy download on another endpoint should not turn a consistently
+		// uploading destination into a predicted download (and vice versa).
+		// On a role switch the long-run EWMA can still be on the wrong
+		// side of 50%. Bound it by the range all recent samples support.
+		switch h.directionStreak {
+		case directionConfidence:
+			result.DownloadFraction = max(1-confidentMinority, result.DownloadFraction)
+			return result
+		case -directionConfidence:
+			result.DownloadFraction = min(confidentMinority, result.DownloadFraction)
+			return result
+		}
 	}
-	// A recent one-way phase is stronger evidence than an older transfer to the
-	// same HTTPS endpoint. Idle/mixed traffic falls back to endpoint history.
+	// Cold or inconsistent endpoints follow a strong family phase. Mixed/idle
+	// traffic uses endpoint history when available, otherwise a balanced prior.
 	switch s.phase[f] {
 	case TrafficDownload:
 		result.DownloadFraction = 1
@@ -92,20 +117,20 @@ func (s *Scheduler) forecastLocked(key string, f Family) workloadForecast {
 // the final size of a future request. CPU evaluation is a few scalar operations
 // per adapter, while relaying and probing continue on independent goroutines.
 func (s *Scheduler) completionScoreLocked(sl *Slot, f Family, forecast workloadForecast) (float64, bool) {
-	down, up := s.capacityLocked(sl, f, 0), s.capacityLocked(sl, f, 1)
 	policy := s.policies[sl.key]
-	known := func(d int, hint float64) bool { return hint > 0 || sl.bandwidthSamples[f][d] >= 3 }
-	if forecast.DownloadFraction > 0 && (!known(0, policy.DownloadMbps) || down < minMeasuredPeak) {
-		return 0, false
-	}
-	if forecast.DownloadFraction < 1 && (!known(1, policy.UploadMbps) || up < minMeasuredPeak) {
-		return 0, false
-	}
 	seconds := 0.0
 	if forecast.DownloadFraction > 0 {
+		down, ok := s.forecastCapacity(sl, f, 0, policy.DownloadMbps)
+		if !ok {
+			return 0, false
+		}
 		seconds += forecast.Bytes * forecast.DownloadFraction / s.availableBandwidthLocked(sl, f, 0, down)
 	}
 	if forecast.DownloadFraction < 1 {
+		up, ok := s.forecastCapacity(sl, f, 1, policy.UploadMbps)
+		if !ok {
+			return 0, false
+		}
 		seconds += forecast.Bytes * (1 - forecast.DownloadFraction) / s.availableBandwidthLocked(sl, f, 1, up)
 	}
 	// Probe destinations can differ from the app's server. Keep their influence
@@ -118,7 +143,6 @@ func (s *Scheduler) availableBandwidthLocked(sl *Slot, f Family, d int, capacity
 	if capacity <= 0 {
 		return 0
 	}
-	load := sl.busy(f)
 	connecting := max(int64(0), sl.actF[f].Load()-int64(len(sl.flows[f])))
 	pending := float64(connecting) + sl.pendingWork[f]
 	workload := float64(sl.sampledBusy[f]) + pending
@@ -130,7 +154,7 @@ func (s *Scheduler) availableBandwidthLocked(sl *Slot, f Family, d int, capacity
 	// consume its bandwidth. They cannot be represented by our own flow count.
 	external := math.Max(0, physical-rate)
 	capacity = math.Max(capacity*.01, capacity-external)
-	if load == 0 {
+	if connecting == 0 && sl.busyCount[f] == 0 {
 		rate = 0
 	}
 	return math.Max(math.Max(0, capacity-rate)/(pending+1), capacity/(workload+1))
@@ -138,19 +162,31 @@ func (s *Scheduler) availableBandwidthLocked(sl *Slot, f Family, d int, capacity
 
 func (s *Scheduler) WorkloadModels() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.history) }
 
-func (s *Scheduler) forecastReadyLocked(f Family, forecast workloadForecast) bool {
+func (s *Scheduler) forecastCapacity(sl *Slot, f Family, d int, hint float64) (float64, bool) {
+	if hint <= 0 && sl.bandwidthSamples[f][d] < 3 {
+		return 0, false
+	}
+	c := capacityWithHint(sl, f, d, hint)
+	return c, c >= minMeasuredPeak
+}
+
+func (s *Scheduler) forecastReadyLocked(f Family, forecast workloadForecast, now time.Time) bool {
 	live := 0
 	for _, sl := range s.slots {
-		if !s.bandwidthEligibleLocked(sl, f) {
+		p := s.policies[sl.key]
+		if !bandwidthEligibleAt(sl, f, p, now) {
 			continue
 		}
 		live++
-		p := s.policies[sl.key]
-		if forecast.DownloadFraction > 0 && (s.capacityLocked(sl, f, 0) < minMeasuredPeak || p.DownloadMbps <= 0 && sl.bandwidthSamples[f][0] < 3) {
-			return false
+		if forecast.DownloadFraction > 0 {
+			if _, ok := s.forecastCapacity(sl, f, 0, p.DownloadMbps); !ok {
+				return false
+			}
 		}
-		if forecast.DownloadFraction < 1 && (s.capacityLocked(sl, f, 1) < minMeasuredPeak || p.UploadMbps <= 0 && sl.bandwidthSamples[f][1] < 3) {
-			return false
+		if forecast.DownloadFraction < 1 {
+			if _, ok := s.forecastCapacity(sl, f, 1, p.UploadMbps); !ok {
+				return false
+			}
 		}
 	}
 	return live > 0

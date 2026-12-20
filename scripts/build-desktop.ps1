@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '0.4.2-desktop',
+    [string]$Version = '0.4.3-desktop',
     [string]$Go = 'go',
     [string]$OutputDirectory = 'dist\desktop',
     [switch]$FrameworkDependent,
@@ -15,7 +15,7 @@ try {
     & $Go build -trimpath -ldflags "-s -w -H=windowsgui -X main.version=$Version" -o (Join-Path $output 'net-merge.exe') ./cmd/net-merge
     if ($LASTEXITCODE -ne 0) { throw 'Go engine build failed' }
     $contained = if ($FrameworkDependent) { 'false' } else { 'true' }
-    dotnet publish desktop\NetMerge.Desktop -c Release -r win-x64 --self-contained $contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $output --nologo
+    dotnet publish desktop\NetMerge.Desktop -c Release -r win-x64 --self-contained $contained "-p:Version=$Version" -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $output --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Desktop publish failed' }
     if (-not $SkipDriver) { & "$PSScriptRoot\fetch-wintun.ps1" -OutDir $output }
     Copy-Item -LiteralPath LICENSE,THIRD-PARTY-NOTICES.md -Destination $output -Force

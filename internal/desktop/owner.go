@@ -16,10 +16,14 @@ type Owner struct {
 	Executable string `json:"executable"`
 }
 type OwnerResolver struct {
-	mu    sync.Mutex
+	listMu   sync.Mutex // UI enumerations share no cache with Resolve.
+	mu       sync.Mutex
+	tcp, udp ownerSnapshot
+	paths    map[uint32]cachedOwner
+}
+type ownerSnapshot struct {
 	at    time.Time
 	table map[endpoint]uint32
-	paths map[uint32]cachedOwner
 }
 type cachedOwner struct {
 	Owner
@@ -30,18 +34,17 @@ func (o *OwnerResolver) Resolve(f engine.Flow) Owner {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := time.Now()
-	if now.Sub(o.at) > 100*time.Millisecond || o.table == nil {
-		o.table = readOwners()
-		o.at = now
+	// TCP decisions do not need the UDP owner tables (or vice versa).
+	// Keep both address families in each snapshot for IPv4-mapped endpoints.
+	group := &o.tcp
+	switch f.Protocol {
+	case "udp":
+		group = &o.udp
+	case "tcp":
+	default:
+		return Owner{}
 	}
-	pid := ownerPID(o.table, f)
-	// Refresh a new socket's family on a cache miss during connection bursts.
-	if pid == 0 {
-		for key, owner := range readFlowOwners(f) {
-			o.table[key] = owner
-		}
-		pid = ownerPID(o.table, f)
-	}
+	pid := group.lookup(now, f, readProtocolOwners, readFlowOwners)
 	if pid == 0 {
 		return Owner{}
 	}
@@ -56,10 +59,25 @@ func (o *OwnerResolver) Resolve(f engine.Flow) Owner {
 	return owner
 }
 
+func (s *ownerSnapshot) lookup(now time.Time, f engine.Flow, refresh func(string) map[endpoint]uint32, refreshFamily func(engine.Flow) map[endpoint]uint32) uint32 {
+	if now.Sub(s.at) > 100*time.Millisecond || s.table == nil {
+		s.table = refresh(f.Protocol)
+		s.at = now
+	}
+	if pid := ownerPID(s.table, f); pid != 0 {
+		return pid
+	}
+	// No negative cache: a newly opened socket may already have appeared.
+	for k, pid := range refreshFamily(f) {
+		s.table[k] = pid
+	}
+	return ownerPID(s.table, f)
+}
+
 // Owners returns current socket-owning applications, deduplicated by executable.
 func (o *OwnerResolver) Owners() []Owner {
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	o.listMu.Lock()
+	defer o.listMu.Unlock()
 	seen := map[string]bool{}
 	seenPID := map[uint32]bool{}
 	result := []Owner{}

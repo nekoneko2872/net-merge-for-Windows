@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -108,7 +107,7 @@ type Service struct {
 	dir, version      string
 	readOnly          bool
 	config            Config
-	routing           atomic.Pointer[Config]
+	routing           atomic.Pointer[routingSnapshot]
 	usage             map[string]*Usage
 	notices           []Notice
 	notified          map[string]bool
@@ -282,9 +281,8 @@ func (s *Service) applyLocked() {
 	s.sched.SetLimits(limits)
 	v6, _ := engine.ParseV6Mode(s.config.IPv6)
 	s.bal.SetV6Mode(v6)
-	// Config maps and slices published here are immutable until replaced by the next save.
-	cfg := s.config
-	s.routing.Store(&cfg)
+	// Publish preset and rule indexes together so a new flow sees one generation.
+	s.routing.Store(compileRouting(s.config))
 	s.applyPoliciesLocked()
 }
 func (s *Service) SaveConfig(c Config) error {
@@ -312,15 +310,8 @@ func (s *Service) SaveConfig(c Config) error {
 }
 func (s *Service) routeFor(f engine.Flow) engine.Route {
 	c := s.routing.Load()
-	r := engine.Route{Fallback: true, LowLatency: c.Preset == "latency", SaveData: c.Preset == "save-data"}
-	any := false
-	for _, rule := range c.Rules {
-		if rule.Enabled {
-			any = true
-			break
-		}
-	}
-	if !any {
+	r := c.defaultRoute
+	if !c.hasRules() {
 		return r
 	}
 	owner := s.owners.Resolve(f)
@@ -330,41 +321,25 @@ func (s *Service) routeFor(f engine.Flow) engine.Route {
 		s.mu.Unlock()
 		return r
 	}
-	// A full executable path has precedence over a filename-only rule.
-	for _, full := range []bool{true, false} {
-		for _, rule := range c.Rules {
-			if !rule.Enabled {
-				continue
-			}
-			isFull := strings.ContainsAny(rule.Executable, "/\\")
-			if isFull != full {
-				continue
-			}
-			match := strings.EqualFold(rule.Executable, owner.Executable)
-			if !isFull {
-				match = strings.EqualFold(rule.Executable, filepath.Base(owner.Executable))
-			}
-			if !match {
-				continue
-			}
-			switch rule.Mode {
-			case "pin":
-				r.Adapter, r.Fallback = rule.Adapter, rule.Fallback
-			case "latency":
-				r.LowLatency, r.SaveData = true, false
-			case "save-data":
-				r.LowLatency, r.SaveData = false, true
-			}
-			s.mu.Lock()
-			hit := s.hits[rule.Executable]
-			hit.Executable = rule.Executable
-			hit.Matches++
-			hit.LastMatch = time.Now()
-			s.hits[rule.Executable] = hit
-			s.mu.Unlock()
-			return r
-		}
+	rule := c.match(owner.Executable)
+	if rule == nil {
+		return r
 	}
+	switch rule.Mode {
+	case "pin":
+		r.Adapter, r.Fallback = rule.Adapter, rule.Fallback
+	case "latency":
+		r.LowLatency, r.SaveData = true, false
+	case "save-data":
+		r.LowLatency, r.SaveData = false, true
+	}
+	s.mu.Lock()
+	hit := s.hits[rule.Executable]
+	hit.Executable = rule.Executable
+	hit.Matches++
+	hit.LastMatch = time.Now()
+	s.hits[rule.Executable] = hit
+	s.mu.Unlock()
 	return r
 }
 func (s *Service) SetMerging(on bool) error {
